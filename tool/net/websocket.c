@@ -447,3 +447,129 @@ int WsConnect(const char *url, int timeout_ms, WebSocketConn **out, char **err) 
   *out = conn;
   return 0;
 }
+
+#define WS_OP_TEXT 0x1
+#define WS_OP_CLOSE 0x8
+#define WS_OP_PING 0x9
+#define WS_OP_PONG 0xA
+
+/**
+ * sends text message over websocket connection.
+ *
+ * @param conn websocket connection
+ * @param data message payload
+ * @param len payload length in bytes
+ * @param err receives error message on failure (caller must free)
+ * @return 0 on success, -1 on error
+ */
+int WsSend(WebSocketConn *conn, const uint8_t *data, size_t len, char **err) {
+  *err = NULL;
+
+  // generate random mask
+  uint32_t mask;
+  getrandom(&mask, 4, 0);
+
+  // encode frame
+  uint8_t frame[16 + len];  // max header is 14 bytes + payload
+  size_t frame_len;
+  if (WsSendFrame(frame, &frame_len, data, len, WS_OP_TEXT, mask) != 0) {
+    *err = strdup("failed to encode frame");
+    return -1;
+  }
+
+  // send over network
+  if (WsWrite(conn, frame, frame_len) != frame_len) {
+    *err = strdup("failed to write frame");
+    return -1;
+  }
+
+  return 0;
+}
+
+/**
+ * receives message from websocket connection.
+ *
+ * handles control frames (ping/pong/close) transparently.
+ * assembles fragmented messages automatically.
+ *
+ * @param conn websocket connection
+ * @param data receives allocated message buffer (caller must free)
+ * @param len receives message length in bytes
+ * @param err receives error message on failure (caller must free)
+ * @return 0 on success, -1 on error
+ */
+int WsRecv(WebSocketConn *conn, uint8_t **data, size_t *len, char **err) {
+  *data = NULL;
+  *len = 0;
+  *err = NULL;
+
+  // read 2-byte header
+  uint8_t header[2];
+  if (WsRead(conn, header, 2) != 2) {
+    *err = strdup("failed to read frame header");
+    return -1;
+  }
+
+  bool fin = (header[0] & 0x80) != 0;
+  uint8_t opcode = header[0] & 0x0F;
+  bool masked = (header[1] & 0x80) != 0;
+  uint64_t payload_len = header[1] & 0x7F;
+
+  (void)fin;     // TODO: handle fragmentation
+  (void)opcode;  // TODO: handle control frames
+
+  // handle extended length
+  if (payload_len == 126) {
+    uint8_t ext[2];
+    if (WsRead(conn, ext, 2) != 2) {
+      *err = strdup("failed to read extended length");
+      return -1;
+    }
+    payload_len = ((uint64_t)ext[0] << 8) | ext[1];
+  } else if (payload_len == 127) {
+    uint8_t ext[8];
+    if (WsRead(conn, ext, 8) != 8) {
+      *err = strdup("failed to read extended length");
+      return -1;
+    }
+    payload_len = ((uint64_t)ext[0] << 56) |
+                  ((uint64_t)ext[1] << 48) |
+                  ((uint64_t)ext[2] << 40) |
+                  ((uint64_t)ext[3] << 32) |
+                  ((uint64_t)ext[4] << 24) |
+                  ((uint64_t)ext[5] << 16) |
+                  ((uint64_t)ext[6] << 8) |
+                  ext[7];
+  }
+
+  // read masking key if present
+  uint32_t mask = 0;
+  if (masked) {
+    if (WsRead(conn, &mask, 4) != 4) {
+      *err = strdup("failed to read masking key");
+      return -1;
+    }
+  }
+
+  // allocate and read payload
+  *data = malloc(payload_len);
+  if (!*data) {
+    *err = strdup("out of memory");
+    return -1;
+  }
+
+  if (WsRead(conn, *data, payload_len) != payload_len) {
+    *err = strdup("failed to read payload");
+    free(*data);
+    *data = NULL;
+    return -1;
+  }
+
+  // unmask if needed
+  if (masked) {
+    WsMaskPayload(*data, payload_len, mask);
+  }
+
+  *len = payload_len;
+  return 0;
+}

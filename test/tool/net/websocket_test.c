@@ -16,6 +16,7 @@
 │ TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR             │
 │ PERFORMANCE OF THIS SOFTWARE.                                                │
 ╚─────────────────────────────────────────────────────────────────────────────*/
+#include <stdbool.h>
 #include "libc/testlib/testlib.h"
 #include "libc/str/str.h"
 #include "libc/mem/mem.h"
@@ -615,4 +616,91 @@ TEST(websocket, connectInvalidUrl) {
   ASSERT_EQ(NULL, conn);
   ASSERT_NE(NULL, err);
   free(err);
+}
+
+// message-level functions
+int WsSend(WebSocketConn *conn, const uint8_t *data, size_t len, char **err);
+int WsRecv(WebSocketConn *conn, uint8_t **data, size_t *len, char **err);
+
+TEST(websocket, wsSendBasicText) {
+  // create socketpair to test sending
+  int fds[2];
+  ASSERT_SYS(0, 0, socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
+
+  WebSocketConn conn = {.fd = fds[0], .using_tls = false, .closed = false};
+
+  // send a text message
+  const char *msg = "Hello";
+  char *err = NULL;
+  int rc = WsSend(&conn, (uint8_t*)msg, strlen(msg), &err);
+
+  ASSERT_EQ(0, rc);
+  ASSERT_EQ(NULL, err);
+
+  // read the frame from the other end and verify structure
+  uint8_t frame[256];
+  ssize_t n = read(fds[1], frame, sizeof(frame));
+
+  // should have at least: 2 byte header + 4 byte mask + 5 byte payload = 11 bytes
+  ASSERT_EQ(11, n);
+
+  // byte 0: FIN=1, RSV=0, OPCODE=0x1 -> 0x81
+  ASSERT_EQ(0x81, frame[0]);
+
+  // byte 1: MASK=1, LEN=5 -> 0x85
+  ASSERT_EQ(0x85, frame[1]);
+
+  // bytes 2-5: masking key (4 random bytes)
+  uint32_t mask;
+  memcpy(&mask, frame + 2, 4);
+
+  // bytes 6-10: masked payload
+  uint8_t payload[5];
+  memcpy(payload, frame + 6, 5);
+  WsMaskPayload(payload, 5, mask);
+
+  // verify payload is "Hello"
+  ASSERT_EQ('H', payload[0]);
+  ASSERT_EQ('e', payload[1]);
+  ASSERT_EQ('l', payload[2]);
+  ASSERT_EQ('l', payload[3]);
+  ASSERT_EQ('o', payload[4]);
+
+  close(fds[0]);
+  close(fds[1]);
+}
+
+TEST(websocket, wsRecvBasicText) {
+  // create socketpair to test receiving
+  int fds[2];
+  ASSERT_SYS(0, 0, socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
+
+  WebSocketConn conn = {.fd = fds[0], .using_tls = false, .closed = false};
+
+  // simulate server sending a text frame (unmasked)
+  // "Hello" text frame: FIN=1, OPCODE=0x1, LEN=5, no mask
+  uint8_t frame[] = {0x81, 0x05, 'H', 'e', 'l', 'l', 'o'};
+  ASSERT_SYS(0, sizeof(frame), write(fds[1], frame, sizeof(frame)));
+
+  // receive the message
+  uint8_t *data = NULL;
+  size_t len;
+  char *err = NULL;
+  int rc = WsRecv(&conn, &data, &len, &err);
+
+  ASSERT_EQ(0, rc);
+  ASSERT_EQ(NULL, err);
+  ASSERT_NE(NULL, data);
+  ASSERT_EQ(5, len);
+
+  // verify the message content
+  ASSERT_EQ('H', data[0]);
+  ASSERT_EQ('e', data[1]);
+  ASSERT_EQ('l', data[2]);
+  ASSERT_EQ('l', data[3]);
+  ASSERT_EQ('o', data[4]);
+
+  free(data);
+  close(fds[0]);
+  close(fds[1]);
 }
