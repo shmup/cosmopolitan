@@ -312,3 +312,143 @@ TEST(websocket, encodePongFrame) {
   ASSERT_EQ('h', unmasked[2]);
   ASSERT_EQ('o', unmasked[3]);
 }
+
+TEST(websocket, decodeExtendedLength126) {
+  // create a server->client frame (unmasked) with 200 byte payload
+  // byte 0: FIN=1, RSV=0, OPCODE=0x1 -> 0x81
+  // byte 1: MASK=0, LEN=126 -> 0x7E
+  // bytes 2-3: 200 in big-endian -> 0x00, 0xC8
+  // bytes 4+: 200 bytes of data
+  uint8_t frame[256];
+  frame[0] = 0x81;
+  frame[1] = 0x7E;
+  frame[2] = 0x00;
+  frame[3] = 0xC8;  // 200 in hex
+
+  // fill payload with pattern
+  for (int i = 0; i < 200; i++) {
+    frame[4 + i] = i & 0xFF;
+  }
+
+  uint8_t *data = NULL;
+  size_t len;
+  uint8_t opcode;
+  bool fin;
+
+  int rc = WsRecvFrame(frame, 4 + 200, &data, &len, &opcode, &fin);
+
+  ASSERT_EQ(0, rc);
+  ASSERT_TRUE(fin);
+  ASSERT_EQ(WS_OP_TEXT, opcode);
+  ASSERT_EQ(200, len);
+  ASSERT_NE(NULL, data);
+
+  // verify payload pattern
+  ASSERT_EQ(0, data[0]);
+  ASSERT_EQ(1, data[1]);
+  ASSERT_EQ(2, data[2]);
+  ASSERT_EQ(199, data[199]);
+
+  free(data);
+}
+
+TEST(websocket, decodeExtendedLength127) {
+  // create a server->client frame (unmasked) with 70000 byte payload
+  // byte 0: FIN=1, RSV=0, OPCODE=0x1 -> 0x81
+  // byte 1: MASK=0, LEN=127 -> 0x7F
+  // bytes 2-9: 70000 in big-endian (0x00000000 00011170)
+  // bytes 10+: 70000 bytes of data
+  size_t payload_size = 70000;
+  uint8_t *frame = malloc(10 + payload_size);
+
+  frame[0] = 0x81;
+  frame[1] = 0x7F;
+  // 70000 = 0x11170 in hex
+  frame[2] = 0x00;
+  frame[3] = 0x00;
+  frame[4] = 0x00;
+  frame[5] = 0x00;
+  frame[6] = 0x00;
+  frame[7] = 0x01;
+  frame[8] = 0x11;
+  frame[9] = 0x70;
+
+  // fill payload with pattern
+  for (size_t i = 0; i < payload_size; i++) {
+    frame[10 + i] = i & 0xFF;
+  }
+
+  uint8_t *data = NULL;
+  size_t len;
+  uint8_t opcode;
+  bool fin;
+
+  int rc = WsRecvFrame(frame, 10 + payload_size, &data, &len, &opcode, &fin);
+
+  ASSERT_EQ(0, rc);
+  ASSERT_TRUE(fin);
+  ASSERT_EQ(WS_OP_TEXT, opcode);
+  ASSERT_EQ(payload_size, len);
+  ASSERT_NE(NULL, data);
+
+  // verify payload pattern
+  ASSERT_EQ(0, data[0]);
+  ASSERT_EQ(1, data[1]);
+  ASSERT_EQ(255, data[255]);
+  ASSERT_EQ(0, data[256]);  // wraps around
+  ASSERT_EQ((70000 - 1) & 0xFF, data[payload_size - 1]);
+
+  free(data);
+  free(frame);
+}
+
+TEST(websocket, decodeErrorTruncatedHeader) {
+  // frame with only 1 byte (need at least 2 for header)
+  uint8_t frame[] = {0x81};
+
+  uint8_t *data = NULL;
+  size_t len;
+  uint8_t opcode;
+  bool fin;
+
+  int rc = WsRecvFrame(frame, sizeof(frame), &data, &len, &opcode, &fin);
+
+  // should fail due to insufficient data
+  ASSERT_EQ(-1, rc);
+}
+
+TEST(websocket, decodeErrorTruncatedPayload) {
+  // header says payload is 10 bytes, but only 5 provided
+  // byte 0: FIN=1, RSV=0, OPCODE=0x1 -> 0x81
+  // byte 1: MASK=0, LEN=10 -> 0x0A
+  // bytes 2-6: only 5 bytes of the promised 10
+  uint8_t frame[] = {0x81, 0x0A, 'a', 'b', 'c', 'd', 'e'};
+
+  uint8_t *data = NULL;
+  size_t len;
+  uint8_t opcode;
+  bool fin;
+
+  int rc = WsRecvFrame(frame, sizeof(frame), &data, &len, &opcode, &fin);
+
+  // should fail due to insufficient payload data
+  ASSERT_EQ(-1, rc);
+}
+
+TEST(websocket, decodeErrorTruncatedExtendedLength) {
+  // header says LEN=126 (2-byte extended length follows), but missing those bytes
+  // byte 0: FIN=1, RSV=0, OPCODE=0x1 -> 0x81
+  // byte 1: MASK=0, LEN=126 -> 0x7E
+  // bytes 2-3: MISSING (should have 2-byte length)
+  uint8_t frame[] = {0x81, 0x7E};
+
+  uint8_t *data = NULL;
+  size_t len;
+  uint8_t opcode;
+  bool fin;
+
+  int rc = WsRecvFrame(frame, sizeof(frame), &data, &len, &opcode, &fin);
+
+  // should fail due to missing extended length field
+  ASSERT_EQ(-1, rc);
+}
