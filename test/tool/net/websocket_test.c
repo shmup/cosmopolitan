@@ -23,6 +23,8 @@
 #include "libc/calls/calls.h"
 #include "libc/sysv/consts/af.h"
 #include "libc/sysv/consts/sock.h"
+#include "libc/thread/thread.h"
+#include "libc/stdio/stdio.h"
 
 // test helpers to call internal functions
 void WsMaskPayload(uint8_t *data, size_t len, uint32_t mask);
@@ -510,6 +512,92 @@ TEST(websocket, wsWriteComplete) {
   char buf[100];
   ASSERT_SYS(0, test_len, read(fds[1], buf, test_len));
   ASSERT_EQ(0, memcmp(buf, test_data, test_len));
+
+  close(fds[0]);
+  close(fds[1]);
+}
+
+// handshake test
+int WsHandshake(WebSocketConn *conn, const char *host, const char *path, char **err);
+
+static void *handshake_server_thread(void *arg) {
+  int fd = *(int*)arg;
+
+  // read the upgrade request
+  char request[4096];
+  ssize_t n = read(fd, request, sizeof(request) - 1);
+  if (n <= 0) return NULL;
+  request[n] = '\0';
+
+  // verify the request looks correct
+  if (!strstr(request, "GET /test HTTP/1.1")) return NULL;
+  if (!strstr(request, "Host: example.com")) return NULL;
+  if (!strstr(request, "Upgrade: websocket")) return NULL;
+  if (!strstr(request, "Connection: Upgrade")) return NULL;
+  if (!strstr(request, "Sec-WebSocket-Version: 13")) return NULL;
+
+  // extract the Sec-WebSocket-Key
+  const char *key_header = "Sec-WebSocket-Key: ";
+  char *key_start = strstr(request, key_header);
+  if (!key_start) return NULL;
+  key_start += strlen(key_header);
+  char *key_end = strstr(key_start, "\r\n");
+  if (!key_end) return NULL;
+
+  size_t key_len = key_end - key_start;
+  if (key_len > 64) return NULL;  // sanity check
+  char key[65];
+  memcpy(key, key_start, key_len);
+  key[key_len] = '\0';
+
+  // compute the accept value (key is max 24 chars base64, guid is 36 chars)
+  char combined[128];
+  snprintf(combined, sizeof(combined), "%s258EAFA5-E914-47DA-95CA-C5AB0DC85B11", key);
+
+  uint8_t hash[20];
+  extern int mbedtls_sha1_ret(const unsigned char *, size_t, unsigned char *);
+  mbedtls_sha1_ret((uint8_t*)combined, strlen(combined), hash);
+
+  extern char *EncodeBase64(const void *, size_t, size_t *);
+  size_t accept_len;
+  char *accept = EncodeBase64(hash, 20, &accept_len);
+  if (!accept) return NULL;
+
+  // send valid 101 response
+  char response[1024];
+  snprintf(response, sizeof(response),
+    "HTTP/1.1 101 Switching Protocols\r\n"
+    "Upgrade: websocket\r\n"
+    "Connection: Upgrade\r\n"
+    "Sec-WebSocket-Accept: %s\r\n"
+    "\r\n",
+    accept);
+
+  write(fd, response, strlen(response));
+  free(accept);
+  return NULL;
+}
+
+TEST(websocket, handshakeSuccess) {
+  // create a socketpair to simulate client-server communication
+  int fds[2];
+  ASSERT_SYS(0, 0, socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
+
+  WebSocketConn conn = {.fd = fds[0], .using_tls = false, .closed = false};
+
+  // spawn a thread to act as the server
+  pthread_t server_thread;
+  int server_fd = fds[1];
+  pthread_create(&server_thread, NULL, handshake_server_thread, &server_fd);
+
+  // perform handshake from client side
+  char *err = NULL;
+  int rc = WsHandshake(&conn, "example.com", "/test", &err);
+
+  pthread_join(server_thread, NULL);
+
+  ASSERT_EQ(0, rc);
+  ASSERT_EQ(NULL, err);
 
   close(fds[0]);
   close(fds[1]);

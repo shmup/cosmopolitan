@@ -22,7 +22,10 @@
 #include "libc/mem/mem.h"
 #include "libc/fmt/conv.h"
 #include "libc/calls/calls.h"
+#include "libc/stdio/rand.h"
 #include "third_party/mbedtls/ssl.h"
+#include "third_party/mbedtls/sha1.h"
+#include "net/http/escape.h"
 
 typedef struct {
   bool is_secure;
@@ -239,4 +242,108 @@ ssize_t WsWrite(WebSocketConn *conn, const void *buf, size_t len) {
   }
 
   return total;
+}
+
+int WsHandshake(WebSocketConn *conn, const char *host, const char *path, char **err) {
+  // generate random 16-byte nonce
+  uint8_t nonce[16];
+  getrandom(nonce, 16, 0);
+
+  // base64 encode the nonce
+  size_t key_len;
+  char *key = EncodeBase64(nonce, 16, &key_len);
+  if (!key) {
+    *err = strdup("failed to encode websocket key");
+    return -1;
+  }
+
+  // build the upgrade request
+  char request[2048];
+  int request_len = snprintf(request, sizeof(request),
+    "GET %s HTTP/1.1\r\n"
+    "Host: %s\r\n"
+    "Upgrade: websocket\r\n"
+    "Connection: Upgrade\r\n"
+    "Sec-WebSocket-Key: %s\r\n"
+    "Sec-WebSocket-Version: 13\r\n"
+    "\r\n",
+    path, host, key);
+
+  // send the request
+  if (WsWrite(conn, request, request_len) != request_len) {
+    *err = strdup("failed to send upgrade request");
+    free(key);
+    return -1;
+  }
+
+  // read the response (up to \r\n\r\n)
+  char response[4096];
+  size_t response_len = 0;
+  bool found_end = false;
+
+  while (response_len < sizeof(response) - 1) {
+    char ch;
+    if (WsRead(conn, &ch, 1) != 1) {
+      *err = strdup("failed to read upgrade response");
+      free(key);
+      return -1;
+    }
+    response[response_len++] = ch;
+
+    // check for \r\n\r\n
+    if (response_len >= 4 &&
+        response[response_len-4] == '\r' &&
+        response[response_len-3] == '\n' &&
+        response[response_len-2] == '\r' &&
+        response[response_len-1] == '\n') {
+      found_end = true;
+      break;
+    }
+  }
+
+  if (!found_end) {
+    *err = strdup("upgrade response too large or incomplete");
+    free(key);
+    return -1;
+  }
+
+  response[response_len] = '\0';
+
+  // validate response status line
+  if (!strstr(response, "HTTP/1.1 101")) {
+    *err = strdup("server did not return 101 Switching Protocols");
+    free(key);
+    return -1;
+  }
+
+  // compute expected accept value
+  char combined[256];
+  snprintf(combined, sizeof(combined), "%s258EAFA5-E914-47DA-95CA-C5AB0DC85B11", key);
+
+  uint8_t hash[20];
+  mbedtls_sha1_ret((uint8_t*)combined, strlen(combined), hash);
+
+  size_t expected_accept_len;
+  char *expected_accept = EncodeBase64(hash, 20, &expected_accept_len);
+  if (!expected_accept) {
+    *err = strdup("failed to encode accept hash");
+    free(key);
+    return -1;
+  }
+
+  // validate Sec-WebSocket-Accept header
+  char accept_header[256];
+  snprintf(accept_header, sizeof(accept_header), "Sec-WebSocket-Accept: %s", expected_accept);
+
+  bool valid = strstr(response, accept_header) != NULL;
+
+  free(key);
+  free(expected_accept);
+
+  if (!valid) {
+    *err = strdup("invalid Sec-WebSocket-Accept header");
+    return -1;
+  }
+
+  return 0;
 }
