@@ -45,6 +45,12 @@ typedef struct {
   mbedtls_ssl_context *ssl;
   mbedtls_ssl_config *ssl_config;
   bool closed;
+
+  // message assembly (fragmented frames)
+  uint8_t *msg_buf;
+  size_t msg_buf_size;
+  size_t msg_buf_used;
+  bool in_fragment;
 } WebSocketConn;
 
 void WsMaskPayload(uint8_t *data, size_t len, uint32_t mask) {
@@ -448,7 +454,9 @@ int WsConnect(const char *url, int timeout_ms, WebSocketConn **out, char **err) 
   return 0;
 }
 
+#define WS_OP_CONTINUATION 0x0
 #define WS_OP_TEXT 0x1
+#define WS_OP_BINARY 0x2
 #define WS_OP_CLOSE 0x8
 #define WS_OP_PING 0x9
 #define WS_OP_PONG 0xA
@@ -503,73 +511,205 @@ int WsRecv(WebSocketConn *conn, uint8_t **data, size_t *len, char **err) {
   *len = 0;
   *err = NULL;
 
-  // read 2-byte header
-  uint8_t header[2];
-  if (WsRead(conn, header, 2) != 2) {
-    *err = strdup("failed to read frame header");
-    return -1;
-  }
-
-  bool fin = (header[0] & 0x80) != 0;
-  uint8_t opcode = header[0] & 0x0F;
-  bool masked = (header[1] & 0x80) != 0;
-  uint64_t payload_len = header[1] & 0x7F;
-
-  (void)fin;     // TODO: handle fragmentation
-  (void)opcode;  // TODO: handle control frames
-
-  // handle extended length
-  if (payload_len == 126) {
-    uint8_t ext[2];
-    if (WsRead(conn, ext, 2) != 2) {
-      *err = strdup("failed to read extended length");
+  // loop to handle control frames transparently
+  while (1) {
+    // read 2-byte header
+    uint8_t header[2];
+    if (WsRead(conn, header, 2) != 2) {
+      *err = strdup("failed to read frame header");
       return -1;
     }
-    payload_len = ((uint64_t)ext[0] << 8) | ext[1];
-  } else if (payload_len == 127) {
-    uint8_t ext[8];
-    if (WsRead(conn, ext, 8) != 8) {
-      *err = strdup("failed to read extended length");
+
+    bool fin = (header[0] & 0x80) != 0;
+    uint8_t opcode = header[0] & 0x0F;
+    bool masked = (header[1] & 0x80) != 0;
+    uint64_t payload_len = header[1] & 0x7F;
+
+    // handle extended length
+    if (payload_len == 126) {
+      uint8_t ext[2];
+      if (WsRead(conn, ext, 2) != 2) {
+        *err = strdup("failed to read extended length");
+        return -1;
+      }
+      payload_len = ((uint64_t)ext[0] << 8) | ext[1];
+    } else if (payload_len == 127) {
+      uint8_t ext[8];
+      if (WsRead(conn, ext, 8) != 8) {
+        *err = strdup("failed to read extended length");
+        return -1;
+      }
+      payload_len = ((uint64_t)ext[0] << 56) |
+                    ((uint64_t)ext[1] << 48) |
+                    ((uint64_t)ext[2] << 40) |
+                    ((uint64_t)ext[3] << 32) |
+                    ((uint64_t)ext[4] << 24) |
+                    ((uint64_t)ext[5] << 16) |
+                    ((uint64_t)ext[6] << 8) |
+                    ext[7];
+    }
+
+    // read masking key if present
+    uint32_t mask = 0;
+    if (masked) {
+      if (WsRead(conn, &mask, 4) != 4) {
+        *err = strdup("failed to read masking key");
+        return -1;
+      }
+    }
+
+    // allocate and read payload
+    uint8_t *payload = malloc(payload_len > 0 ? payload_len : 1);
+    if (!payload) {
+      *err = strdup("out of memory");
       return -1;
     }
-    payload_len = ((uint64_t)ext[0] << 56) |
-                  ((uint64_t)ext[1] << 48) |
-                  ((uint64_t)ext[2] << 40) |
-                  ((uint64_t)ext[3] << 32) |
-                  ((uint64_t)ext[4] << 24) |
-                  ((uint64_t)ext[5] << 16) |
-                  ((uint64_t)ext[6] << 8) |
-                  ext[7];
-  }
 
-  // read masking key if present
-  uint32_t mask = 0;
-  if (masked) {
-    if (WsRead(conn, &mask, 4) != 4) {
-      *err = strdup("failed to read masking key");
+    if (payload_len > 0 && WsRead(conn, payload, payload_len) != payload_len) {
+      *err = strdup("failed to read payload");
+      free(payload);
       return -1;
     }
-  }
 
-  // allocate and read payload
-  *data = malloc(payload_len);
-  if (!*data) {
-    *err = strdup("out of memory");
+    // unmask if needed
+    if (masked) {
+      WsMaskPayload(payload, payload_len, mask);
+    }
+
+    // handle control frames
+    if (opcode == WS_OP_CLOSE) {
+      conn->closed = true;
+      free(payload);
+      *err = strdup("connection closed");
+      return -1;
+    }
+
+    if (opcode == WS_OP_PING) {
+      // auto-respond with pong containing same payload
+      uint32_t pong_mask;
+      getrandom(&pong_mask, 4, 0);
+      uint8_t pong_frame[14 + payload_len];
+      size_t pong_len;
+      if (WsSendFrame(pong_frame, &pong_len, payload, payload_len, WS_OP_PONG, pong_mask) == 0) {
+        WsWrite(conn, pong_frame, pong_len);
+      }
+      free(payload);
+      continue;  // loop to read next frame
+    }
+
+    if (opcode == WS_OP_PONG) {
+      // ignore pongs (we don't send pings in v1)
+      free(payload);
+      continue;
+    }
+
+    // handle data frames (TEXT, BINARY, or CONTINUATION)
+    if (opcode == WS_OP_TEXT || opcode == WS_OP_BINARY || opcode == WS_OP_CONTINUATION) {
+      // if this is a start frame (TEXT/BINARY) with FIN=0, start fragmentation
+      if ((opcode == WS_OP_TEXT || opcode == WS_OP_BINARY) && !fin) {
+        conn->in_fragment = true;
+        conn->msg_buf_used = 0;
+        if (conn->msg_buf_size < payload_len) {
+          conn->msg_buf_size = payload_len * 2;
+          conn->msg_buf = realloc(conn->msg_buf, conn->msg_buf_size);
+          if (!conn->msg_buf) {
+            free(payload);
+            *err = strdup("out of memory");
+            return -1;
+          }
+        }
+        memcpy(conn->msg_buf, payload, payload_len);
+        conn->msg_buf_used = payload_len;
+        free(payload);
+        continue;  // read next frame
+      }
+
+      // if this is a continuation frame
+      if (opcode == WS_OP_CONTINUATION && conn->in_fragment) {
+        // grow buffer if needed
+        if (conn->msg_buf_size < conn->msg_buf_used + payload_len) {
+          conn->msg_buf_size = (conn->msg_buf_used + payload_len) * 2;
+          conn->msg_buf = realloc(conn->msg_buf, conn->msg_buf_size);
+          if (!conn->msg_buf) {
+            free(payload);
+            *err = strdup("out of memory");
+            return -1;
+          }
+        }
+        memcpy(conn->msg_buf + conn->msg_buf_used, payload, payload_len);
+        conn->msg_buf_used += payload_len;
+        free(payload);
+
+        // if this is the final fragment, return assembled message
+        if (fin) {
+          conn->in_fragment = false;
+          *data = malloc(conn->msg_buf_used);
+          if (!*data) {
+            *err = strdup("out of memory");
+            return -1;
+          }
+          memcpy(*data, conn->msg_buf, conn->msg_buf_used);
+          *len = conn->msg_buf_used;
+          return 0;
+        }
+
+        continue;  // read next fragment
+      }
+
+      // if this is a single unfragmented frame (FIN=1)
+      if ((opcode == WS_OP_TEXT || opcode == WS_OP_BINARY) && fin) {
+        *data = payload;
+        *len = payload_len;
+        return 0;
+      }
+
+      // unexpected fragmentation state
+      free(payload);
+      *err = strdup("unexpected fragmentation");
+      return -1;
+    }
+
+    // unexpected opcode
+    free(payload);
+    *err = strdup("unexpected opcode");
     return -1;
   }
+}
 
-  if (WsRead(conn, *data, payload_len) != payload_len) {
-    *err = strdup("failed to read payload");
-    free(*data);
-    *data = NULL;
-    return -1;
+void WsClose(WebSocketConn *conn) {
+  if (!conn) return;
+
+  // send close frame if not already closed
+  if (!conn->closed) {
+    uint32_t mask;
+    getrandom(&mask, 4, 0);
+    uint8_t close_frame[6];
+    size_t close_len;
+    if (WsSendFrame(close_frame, &close_len, NULL, 0, WS_OP_CLOSE, mask) == 0) {
+      WsWrite(conn, close_frame, close_len);
+    }
+    conn->closed = true;
   }
 
-  // unmask if needed
-  if (masked) {
-    WsMaskPayload(*data, payload_len, mask);
+  // cleanup TLS
+  if (conn->ssl) {
+    mbedtls_ssl_close_notify(conn->ssl);
+    mbedtls_ssl_free(conn->ssl);
+    free(conn->ssl);
+  }
+  if (conn->ssl_config) {
+    mbedtls_ssl_config_free(conn->ssl_config);
+    free(conn->ssl_config);
   }
 
-  *len = payload_len;
-  return 0;
+  // close socket
+  if (conn->fd != -1) {
+    close(conn->fd);
+  }
+
+  // free buffers
+  free(conn->msg_buf);
+
+  // free connection structure
+  free(conn);
 }

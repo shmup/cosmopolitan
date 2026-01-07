@@ -467,6 +467,10 @@ typedef struct {
   void *ssl;
   void *ssl_config;
   bool closed;
+  uint8_t *msg_buf;
+  size_t msg_buf_size;
+  size_t msg_buf_used;
+  bool in_fragment;
 } WebSocketConn;
 
 ssize_t WsRead(WebSocketConn *conn, void *buf, size_t len);
@@ -701,6 +705,120 @@ TEST(websocket, wsRecvBasicText) {
   ASSERT_EQ('o', data[4]);
 
   free(data);
+  close(fds[0]);
+  close(fds[1]);
+}
+
+TEST(websocket, wsRecvPingAutoPong) {
+  // create socketpair to test ping/pong
+  int fds[2];
+  ASSERT_SYS(0, 0, socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
+
+  WebSocketConn conn = {.fd = fds[0], .using_tls = false, .closed = false};
+
+  // send ping frame (unmasked) followed by text frame
+  // ping: FIN=1, OPCODE=0x9, LEN=4, "test"
+  // text: FIN=1, OPCODE=0x1, LEN=2, "ok"
+  uint8_t frames[] = {
+    0x89, 0x04, 't', 'e', 's', 't',  // ping
+    0x81, 0x02, 'o', 'k'              // text
+  };
+  ASSERT_SYS(0, sizeof(frames), write(fds[1], frames, sizeof(frames)));
+
+  // receive should skip ping and return text
+  uint8_t *data = NULL;
+  size_t len;
+  char *err = NULL;
+  int rc = WsRecv(&conn, &data, &len, &err);
+
+  ASSERT_EQ(0, rc);
+  ASSERT_EQ(2, len);
+  ASSERT_EQ('o', data[0]);
+  ASSERT_EQ('k', data[1]);
+
+  // verify pong was sent back (read from other end)
+  uint8_t pong_header[2];
+  ssize_t n = read(fds[1], pong_header, 2);
+  ASSERT_EQ(2, n);
+  ASSERT_EQ(0x8A, pong_header[0]);  // FIN=1, OPCODE=0xA (pong)
+  ASSERT_EQ(0x84, pong_header[1]);  // MASK=1, LEN=4
+
+  free(data);
+  close(fds[0]);
+  close(fds[1]);
+}
+
+TEST(websocket, wsRecvCloseFrame) {
+  int fds[2];
+  ASSERT_SYS(0, 0, socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
+
+  WebSocketConn conn = {.fd = fds[0], .using_tls = false, .closed = false};
+
+  // send close frame (unmasked, empty payload)
+  // close: FIN=1, OPCODE=0x8, LEN=0
+  uint8_t frame[] = {0x88, 0x00};
+  ASSERT_SYS(0, sizeof(frame), write(fds[1], frame, sizeof(frame)));
+
+  // receive should fail with "connection closed"
+  uint8_t *data = NULL;
+  size_t len;
+  char *err = NULL;
+  int rc = WsRecv(&conn, &data, &len, &err);
+
+  ASSERT_EQ(-1, rc);
+  ASSERT_NE(NULL, err);
+  ASSERT_TRUE(strstr(err, "closed") != NULL);
+  ASSERT_TRUE(conn.closed);
+
+  free(err);
+  close(fds[0]);
+  close(fds[1]);
+}
+
+TEST(websocket, wsRecvFragmentedMessage) {
+  int fds[2];
+  ASSERT_SYS(0, 0, socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
+
+  WebSocketConn conn = {
+    .fd = fds[0],
+    .using_tls = false,
+    .closed = false,
+    .msg_buf = NULL,
+    .msg_buf_size = 0,
+    .msg_buf_used = 0,
+    .in_fragment = false
+  };
+
+  // send fragmented message: "Hello" + "World"
+  // frame 1: FIN=0, OPCODE=0x1 (text), LEN=5, "Hello"
+  // frame 2: FIN=1, OPCODE=0x0 (continuation), LEN=5, "World"
+  uint8_t frames[] = {
+    0x01, 0x05, 'H', 'e', 'l', 'l', 'o',  // first fragment
+    0x80, 0x05, 'W', 'o', 'r', 'l', 'd'   // final fragment
+  };
+  ASSERT_SYS(0, sizeof(frames), write(fds[1], frames, sizeof(frames)));
+
+  // receive should assemble and return complete message
+  uint8_t *data = NULL;
+  size_t len;
+  char *err = NULL;
+  int rc = WsRecv(&conn, &data, &len, &err);
+
+  ASSERT_EQ(0, rc);
+  ASSERT_EQ(10, len);
+  ASSERT_EQ('H', data[0]);
+  ASSERT_EQ('e', data[1]);
+  ASSERT_EQ('l', data[2]);
+  ASSERT_EQ('l', data[3]);
+  ASSERT_EQ('o', data[4]);
+  ASSERT_EQ('W', data[5]);
+  ASSERT_EQ('o', data[6]);
+  ASSERT_EQ('r', data[7]);
+  ASSERT_EQ('l', data[8]);
+  ASSERT_EQ('d', data[9]);
+
+  free(data);
+  free(conn.msg_buf);
   close(fds[0]);
   close(fds[1]);
 }
