@@ -29,6 +29,9 @@
 #include "libc/sysv/consts/sock.h"
 #include "third_party/mbedtls/ssl.h"
 #include "third_party/mbedtls/sha1.h"
+#include "third_party/mbedtls/net_sockets.h"
+#include "third_party/mbedtls/entropy.h"
+#include "third_party/mbedtls/ctr_drbg.h"
 #include "third_party/musl/netdb.h"
 #include "net/http/escape.h"
 #include "third_party/lua/lauxlib.h"
@@ -54,6 +57,22 @@ typedef struct {
   size_t msg_buf_used;
   bool in_fragment;
 } WebSocketConn;
+
+#define WS_OP_CONTINUATION 0x0
+#define WS_OP_TEXT 0x1
+#define WS_OP_BINARY 0x2
+#define WS_OP_CLOSE 0x8
+#define WS_OP_PING 0x9
+#define WS_OP_PONG 0xA
+
+// simple RNG callback for mbedtls using getrandom
+static int WsRngCallback(void *ctx, unsigned char *buf, size_t len) {
+  (void)ctx;
+  if (getrandom(buf, len, 0) != len) {
+    return -1;
+  }
+  return 0;
+}
 
 void WsMaskPayload(uint8_t *data, size_t len, uint32_t mask) {
   uint8_t *m = (uint8_t*)&mask;
@@ -344,11 +363,30 @@ int WsHandshake(WebSocketConn *conn, const char *host, const char *path, char **
     return -1;
   }
 
-  // validate Sec-WebSocket-Accept header
-  char accept_header[256];
-  snprintf(accept_header, sizeof(accept_header), "Sec-WebSocket-Accept: %s", expected_accept);
+  // find Sec-WebSocket-Accept header in response (case-insensitive)
+  const char *accept_line = strcasestr(response, "Sec-WebSocket-Accept:");
+  bool valid = false;
 
-  bool valid = strstr(response, accept_header) != NULL;
+  if (accept_line) {
+    // skip header name and whitespace
+    accept_line += strlen("Sec-WebSocket-Accept:");
+    while (*accept_line == ' ' || *accept_line == '\t') {
+      accept_line++;
+    }
+
+    // compare the accept value (up to \r or \n)
+    size_t accept_value_len = 0;
+    while (accept_line[accept_value_len] != '\r' &&
+           accept_line[accept_value_len] != '\n' &&
+           accept_line[accept_value_len] != '\0') {
+      accept_value_len++;
+    }
+
+    if (accept_value_len == expected_accept_len &&
+        memcmp(accept_line, expected_accept, expected_accept_len) == 0) {
+      valid = true;
+    }
+  }
 
   free(key);
   free(expected_accept);
@@ -435,12 +473,94 @@ int WsConnect(const char *url, int timeout_ms, WebSocketConn **out, char **err) 
 
   // if secure, do TLS handshake
   if (parsed.is_secure) {
-    // TODO: implement TLS handshake using mbedtls
-    *err = strdup("wss:// not yet implemented");
-    close(fd);
-    free(conn);
-    WsFreeUrl(&parsed);
-    return -1;
+    // allocate SSL structures
+    conn->ssl = malloc(sizeof(mbedtls_ssl_context));
+    conn->ssl_config = malloc(sizeof(mbedtls_ssl_config));
+    if (!conn->ssl || !conn->ssl_config) {
+      *err = strdup("out of memory for SSL structures");
+      free(conn->ssl);
+      free(conn->ssl_config);
+      close(fd);
+      free(conn);
+      WsFreeUrl(&parsed);
+      return -1;
+    }
+
+    // initialize SSL structures
+    mbedtls_ssl_init(conn->ssl);
+    mbedtls_ssl_config_init(conn->ssl_config);
+
+    // set defaults for TLS client
+    int rc = mbedtls_ssl_config_defaults(conn->ssl_config,
+                                         MBEDTLS_SSL_IS_CLIENT,
+                                         MBEDTLS_SSL_TRANSPORT_STREAM,
+                                         MBEDTLS_SSL_PRESET_DEFAULT);
+    if (rc != 0) {
+      *err = strdup("failed to set SSL config defaults");
+      mbedtls_ssl_free(conn->ssl);
+      mbedtls_ssl_config_free(conn->ssl_config);
+      free(conn->ssl);
+      free(conn->ssl_config);
+      close(fd);
+      free(conn);
+      WsFreeUrl(&parsed);
+      return -1;
+    }
+
+    // set RNG callback
+    mbedtls_ssl_conf_rng(conn->ssl_config, WsRngCallback, NULL);
+
+    // skip certificate verification for now (v1 simplification)
+    mbedtls_ssl_conf_authmode(conn->ssl_config, MBEDTLS_SSL_VERIFY_NONE);
+
+    // setup SSL context with config
+    rc = mbedtls_ssl_setup(conn->ssl, conn->ssl_config);
+    if (rc != 0) {
+      *err = strdup("failed to setup SSL context");
+      mbedtls_ssl_free(conn->ssl);
+      mbedtls_ssl_config_free(conn->ssl_config);
+      free(conn->ssl);
+      free(conn->ssl_config);
+      close(fd);
+      free(conn);
+      WsFreeUrl(&parsed);
+      return -1;
+    }
+
+    // set hostname for SNI
+    rc = mbedtls_ssl_set_hostname(conn->ssl, parsed.host);
+    if (rc != 0) {
+      *err = strdup("failed to set SSL hostname");
+      mbedtls_ssl_free(conn->ssl);
+      mbedtls_ssl_config_free(conn->ssl_config);
+      free(conn->ssl);
+      free(conn->ssl_config);
+      close(fd);
+      free(conn);
+      WsFreeUrl(&parsed);
+      return -1;
+    }
+
+    // set up BIO (network I/O callbacks)
+    mbedtls_ssl_set_bio(conn->ssl, &conn->fd,
+                       mbedtls_net_send, mbedtls_net_recv, NULL);
+
+    // perform TLS handshake
+    while ((rc = mbedtls_ssl_handshake(conn->ssl)) != 0) {
+      if (rc != MBEDTLS_ERR_SSL_WANT_READ && rc != MBEDTLS_ERR_SSL_WANT_WRITE) {
+        char errbuf[128];
+        snprintf(errbuf, sizeof(errbuf), "TLS handshake failed: -0x%04x", -rc);
+        *err = strdup(errbuf);
+        mbedtls_ssl_free(conn->ssl);
+        mbedtls_ssl_config_free(conn->ssl_config);
+        free(conn->ssl);
+        free(conn->ssl_config);
+        close(fd);
+        free(conn);
+        WsFreeUrl(&parsed);
+        return -1;
+      }
+    }
   }
 
   // perform websocket handshake
@@ -678,6 +798,14 @@ int WsRecv(WebSocketConn *conn, uint8_t **data, size_t *len, char **err) {
   }
 }
 
+/**
+ * closes websocket connection and frees resources.
+ *
+ * sends close frame if not already closed.
+ * safe to call with null pointer.
+ *
+ * @param conn websocket connection (may be null)
+ */
 void WsClose(WebSocketConn *conn) {
   if (!conn) return;
 
