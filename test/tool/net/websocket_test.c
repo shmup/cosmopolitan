@@ -18,9 +18,20 @@
 ╚─────────────────────────────────────────────────────────────────────────────*/
 #include "libc/testlib/testlib.h"
 #include "libc/str/str.h"
+#include "libc/mem/mem.h"
 
-// test helper to call internal masking function
+// test helpers to call internal functions
 void WsMaskPayload(uint8_t *data, size_t len, uint32_t mask);
+
+typedef struct {
+  bool is_secure;
+  char *host;
+  int port;
+  char *path;
+} WsUrl;
+
+int WsParseUrl(const char *url, WsUrl *out, char **err);
+void WsFreeUrl(WsUrl *url);
 
 TEST(websocket, maskPayload) {
   uint8_t data[] = "Hello";
@@ -41,4 +52,65 @@ TEST(websocket, maskPayload) {
   ASSERT_EQ('l', data[2]);
   ASSERT_EQ('l', data[3]);
   ASSERT_EQ('o', data[4]);
+}
+
+TEST(websocket, parseUrlBasicWs) {
+  WsUrl url;
+  char *err = NULL;
+  int rc = WsParseUrl("ws://example.com/path", &url, &err);
+
+  ASSERT_EQ(0, rc);
+  ASSERT_FALSE(url.is_secure);
+  ASSERT_STREQ("example.com", url.host);
+  ASSERT_EQ(80, url.port);
+  ASSERT_STREQ("/path", url.path);
+
+  WsFreeUrl(&url);
+}
+
+TEST(websocket, parseUrlBasicWss) {
+  WsUrl url;
+  char *err = NULL;
+  int rc = WsParseUrl("wss://secure.example.com/api", &url, &err);
+
+  ASSERT_EQ(0, rc);
+  ASSERT_TRUE(url.is_secure);
+  ASSERT_STREQ("secure.example.com", url.host);
+  ASSERT_EQ(443, url.port);
+  ASSERT_STREQ("/api", url.path);
+
+  WsFreeUrl(&url);
+}
+
+TEST(websocket, parseUrlWithPort) {
+  WsUrl url;
+  char *err = NULL;
+  int rc = WsParseUrl("ws://example.com:8080/path", &url, &err);
+
+  ASSERT_EQ(0, rc);
+  ASSERT_STREQ("example.com", url.host);
+  ASSERT_EQ(8080, url.port);
+
+  WsFreeUrl(&url);
+}
+
+TEST(websocket, parseUrlWithQuery) {
+  WsUrl url;
+  char *err = NULL;
+  int rc = WsParseUrl("wss://api.example.com/sub?foo=bar&baz=qux", &url, &err);
+
+  ASSERT_EQ(0, rc);
+  ASSERT_STREQ("/sub?foo=bar&baz=qux", url.path);
+
+  WsFreeUrl(&url);
+}
+
+TEST(websocket, parseUrlInvalidScheme) {
+  WsUrl url;
+  char *err = NULL;
+  int rc = WsParseUrl("http://example.com/path", &url, &err);
+
+  ASSERT_EQ(-1, rc);
+  ASSERT_NE(NULL, err);
+  free(err);
 }
