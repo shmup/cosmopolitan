@@ -21,6 +21,8 @@
 #include "libc/str/str.h"
 #include "libc/mem/mem.h"
 #include "libc/fmt/conv.h"
+#include "libc/calls/calls.h"
+#include "third_party/mbedtls/ssl.h"
 
 typedef struct {
   bool is_secure;
@@ -28,6 +30,14 @@ typedef struct {
   int port;
   char *path;
 } WsUrl;
+
+typedef struct {
+  int fd;
+  bool using_tls;
+  mbedtls_ssl_context *ssl;
+  mbedtls_ssl_config *ssl_config;
+  bool closed;
+} WebSocketConn;
 
 void WsMaskPayload(uint8_t *data, size_t len, uint32_t mask) {
   uint8_t *m = (uint8_t*)&mask;
@@ -191,4 +201,42 @@ int WsParseUrl(const char *url, WsUrl *out, char **err) {
 void WsFreeUrl(WsUrl *url) {
   free(url->host);
   free(url->path);
+}
+
+ssize_t WsRead(WebSocketConn *conn, void *buf, size_t len) {
+  size_t total = 0;
+  uint8_t *ptr = (uint8_t *)buf;
+
+  while (total < len) {
+    ssize_t n;
+    if (conn->using_tls) {
+      n = mbedtls_ssl_read(conn->ssl, ptr + total, len - total);
+      if (n <= 0) return -1;
+    } else {
+      n = read(conn->fd, ptr + total, len - total);
+      if (n <= 0) return -1;
+    }
+    total += n;
+  }
+
+  return total;
+}
+
+ssize_t WsWrite(WebSocketConn *conn, const void *buf, size_t len) {
+  size_t total = 0;
+  const uint8_t *ptr = (const uint8_t *)buf;
+
+  while (total < len) {
+    ssize_t n;
+    if (conn->using_tls) {
+      n = mbedtls_ssl_write(conn->ssl, ptr + total, len - total);
+      if (n <= 0) return -1;
+    } else {
+      n = write(conn->fd, ptr + total, len - total);
+      if (n <= 0) return -1;
+    }
+    total += n;
+  }
+
+  return total;
 }

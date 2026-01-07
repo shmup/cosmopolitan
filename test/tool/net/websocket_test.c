@@ -19,6 +19,10 @@
 #include "libc/testlib/testlib.h"
 #include "libc/str/str.h"
 #include "libc/mem/mem.h"
+#include "libc/sock/sock.h"
+#include "libc/calls/calls.h"
+#include "libc/sysv/consts/af.h"
+#include "libc/sysv/consts/sock.h"
 
 // test helpers to call internal functions
 void WsMaskPayload(uint8_t *data, size_t len, uint32_t mask);
@@ -451,4 +455,62 @@ TEST(websocket, decodeErrorTruncatedExtendedLength) {
 
   // should fail due to missing extended length field
   ASSERT_EQ(-1, rc);
+}
+
+// I/O helpers test
+typedef struct {
+  int fd;
+  bool using_tls;
+  void *ssl;
+  void *ssl_config;
+  bool closed;
+} WebSocketConn;
+
+ssize_t WsRead(WebSocketConn *conn, void *buf, size_t len);
+ssize_t WsWrite(WebSocketConn *conn, const void *buf, size_t len);
+
+TEST(websocket, wsReadComplete) {
+  // test that WsRead ensures complete reads even with partial data
+  int fds[2];
+  ASSERT_SYS(0, 0, socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
+
+  WebSocketConn conn = {.fd = fds[0], .using_tls = false, .closed = false};
+
+  // write test data from the other end
+  const char *test_data = "Hello, WebSocket!";
+  size_t test_len = strlen(test_data);
+  ASSERT_SYS(0, test_len, write(fds[1], test_data, test_len));
+
+  // read it back through WsRead
+  char buf[100];
+  ssize_t n = WsRead(&conn, buf, test_len);
+
+  ASSERT_EQ(test_len, n);
+  ASSERT_EQ(0, memcmp(buf, test_data, test_len));
+
+  close(fds[0]);
+  close(fds[1]);
+}
+
+TEST(websocket, wsWriteComplete) {
+  // test that WsWrite ensures complete writes
+  int fds[2];
+  ASSERT_SYS(0, 0, socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
+
+  WebSocketConn conn = {.fd = fds[0], .using_tls = false, .closed = false};
+
+  // write test data through WsWrite
+  const char *test_data = "WebSocket write test";
+  size_t test_len = strlen(test_data);
+  ssize_t n = WsWrite(&conn, test_data, test_len);
+
+  ASSERT_EQ(test_len, n);
+
+  // read it back from the other end
+  char buf[100];
+  ASSERT_SYS(0, test_len, read(fds[1], buf, test_len));
+  ASSERT_EQ(0, memcmp(buf, test_data, test_len));
+
+  close(fds[0]);
+  close(fds[1]);
 }
