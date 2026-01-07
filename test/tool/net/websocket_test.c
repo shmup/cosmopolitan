@@ -517,6 +517,9 @@ TEST(websocket, wsWriteComplete) {
   close(fds[1]);
 }
 
+// connect test
+int WsConnect(const char *url, int timeout_ms, WebSocketConn **out, char **err);
+
 // handshake test
 int WsHandshake(WebSocketConn *conn, const char *host, const char *path, char **err);
 
@@ -601,4 +604,15 @@ TEST(websocket, handshakeSuccess) {
 
   close(fds[0]);
   close(fds[1]);
+}
+
+TEST(websocket, connectInvalidUrl) {
+  WebSocketConn *conn = NULL;
+  char *err = NULL;
+  int rc = WsConnect("http://example.com", 5000, &conn, &err);
+
+  ASSERT_EQ(-1, rc);
+  ASSERT_EQ(NULL, conn);
+  ASSERT_NE(NULL, err);
+  free(err);
 }

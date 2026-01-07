@@ -23,8 +23,13 @@
 #include "libc/fmt/conv.h"
 #include "libc/calls/calls.h"
 #include "libc/stdio/rand.h"
+#include "libc/sock/sock.h"
+#include "libc/sysv/consts/af.h"
+#include "libc/sysv/consts/ipproto.h"
+#include "libc/sysv/consts/sock.h"
 #include "third_party/mbedtls/ssl.h"
 #include "third_party/mbedtls/sha1.h"
+#include "third_party/musl/netdb.h"
 #include "net/http/escape.h"
 
 typedef struct {
@@ -345,5 +350,100 @@ int WsHandshake(WebSocketConn *conn, const char *host, const char *path, char **
     return -1;
   }
 
+  return 0;
+}
+
+/**
+ * connects to websocket server.
+ *
+ * @param url must be ws:// or wss://
+ * @param out receives connection handle on success
+ * @param err receives error message on failure (caller must free)
+ * @return 0 on success, -1 on error
+ */
+int WsConnect(const char *url, int timeout_ms, WebSocketConn **out, char **err) {
+  *out = NULL;
+  *err = NULL;
+
+  // parse the URL
+  WsUrl parsed;
+  if (WsParseUrl(url, &parsed, err) != 0) {
+    return -1;
+  }
+
+  // resolve hostname
+  struct addrinfo hints = {0};
+  hints.ai_family = AF_UNSPEC;
+  hints.ai_socktype = SOCK_STREAM;
+  hints.ai_protocol = IPPROTO_TCP;
+
+  char port_str[16];
+  snprintf(port_str, sizeof(port_str), "%d", parsed.port);
+
+  struct addrinfo *result = NULL;
+  int gai_rc = getaddrinfo(parsed.host, port_str, &hints, &result);
+  if (gai_rc != 0) {
+    *err = strdup("failed to resolve hostname");
+    WsFreeUrl(&parsed);
+    return -1;
+  }
+
+  // create socket and connect
+  int fd = -1;
+  struct addrinfo *rp;
+  for (rp = result; rp != NULL; rp = rp->ai_next) {
+    fd = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
+    if (fd == -1) continue;
+
+    // TODO: apply timeout_ms to connect
+    if (connect(fd, rp->ai_addr, rp->ai_addrlen) == 0) {
+      break;  // success
+    }
+
+    close(fd);
+    fd = -1;
+  }
+
+  freeaddrinfo(result);
+
+  if (fd == -1) {
+    *err = strdup("failed to connect");
+    WsFreeUrl(&parsed);
+    return -1;
+  }
+
+  // allocate connection structure
+  WebSocketConn *conn = calloc(1, sizeof(WebSocketConn));
+  if (!conn) {
+    *err = strdup("out of memory");
+    close(fd);
+    WsFreeUrl(&parsed);
+    return -1;
+  }
+
+  conn->fd = fd;
+  conn->using_tls = parsed.is_secure;
+  conn->closed = false;
+
+  // if secure, do TLS handshake
+  if (parsed.is_secure) {
+    // TODO: implement TLS handshake using mbedtls
+    *err = strdup("wss:// not yet implemented");
+    close(fd);
+    free(conn);
+    WsFreeUrl(&parsed);
+    return -1;
+  }
+
+  // perform websocket handshake
+  if (WsHandshake(conn, parsed.host, parsed.path, err) != 0) {
+    close(fd);
+    free(conn);
+    WsFreeUrl(&parsed);
+    return -1;
+  }
+
+  WsFreeUrl(&parsed);
+  *out = conn;
   return 0;
 }
