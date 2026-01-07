@@ -31,6 +31,8 @@
 #include "third_party/mbedtls/sha1.h"
 #include "third_party/musl/netdb.h"
 #include "net/http/escape.h"
+#include "third_party/lua/lauxlib.h"
+#include "third_party/lua/lua.h"
 
 typedef struct {
   bool is_secure;
@@ -712,4 +714,146 @@ void WsClose(WebSocketConn *conn) {
 
   // free connection structure
   free(conn);
+}
+
+// lua bindings
+
+#define WS_CONN_MT "WebSocketConn"
+
+// ws.connect(url [, options]) → conn or (nil, error)
+static int LuaWebSocketConnect(lua_State *L) {
+  const char *url = luaL_checkstring(L, 1);
+  int timeout_ms = 30000;  // default 30 seconds
+
+  // check for options table
+  if (lua_istable(L, 2)) {
+    lua_getfield(L, 2, "timeout");
+    if (lua_isnumber(L, -1)) {
+      timeout_ms = lua_tointeger(L, -1);
+    }
+    lua_pop(L, 1);
+  }
+
+  // connect
+  WebSocketConn *conn = NULL;
+  char *err = NULL;
+  if (WsConnect(url, timeout_ms, &conn, &err) != 0) {
+    lua_pushnil(L);
+    lua_pushstring(L, err ? err : "connection failed");
+    free(err);
+    return 2;
+  }
+
+  // create userdata
+  WebSocketConn **udata = lua_newuserdata(L, sizeof(WebSocketConn *));
+  *udata = conn;
+
+  // set metatable
+  luaL_getmetatable(L, WS_CONN_MT);
+  lua_setmetatable(L, -2);
+
+  return 1;
+}
+
+// conn:recv() → msg or (nil, error)
+static int LuaWebSocketRecv(lua_State *L) {
+  WebSocketConn **udata = luaL_checkudata(L, 1, WS_CONN_MT);
+  WebSocketConn *conn = *udata;
+
+  if (!conn) {
+    lua_pushnil(L);
+    lua_pushstring(L, "connection closed");
+    return 2;
+  }
+
+  uint8_t *data = NULL;
+  size_t len = 0;
+  char *err = NULL;
+
+  if (WsRecv(conn, &data, &len, &err) != 0) {
+    lua_pushnil(L);
+    lua_pushstring(L, err ? err : "recv failed");
+    free(err);
+    return 2;
+  }
+
+  lua_pushlstring(L, (char *)data, len);
+  free(data);
+  return 1;
+}
+
+// conn:send(data) → true or (nil, error)
+static int LuaWebSocketSend(lua_State *L) {
+  WebSocketConn **udata = luaL_checkudata(L, 1, WS_CONN_MT);
+  WebSocketConn *conn = *udata;
+
+  if (!conn) {
+    lua_pushnil(L);
+    lua_pushstring(L, "connection closed");
+    return 2;
+  }
+
+  size_t len;
+  const uint8_t *data = (const uint8_t *)luaL_checklstring(L, 2, &len);
+
+  char *err = NULL;
+  if (WsSend(conn, data, len, &err) != 0) {
+    lua_pushnil(L);
+    lua_pushstring(L, err ? err : "send failed");
+    free(err);
+    return 2;
+  }
+
+  lua_pushboolean(L, 1);
+  return 1;
+}
+
+// conn:close()
+static int LuaWebSocketClose(lua_State *L) {
+  WebSocketConn **udata = luaL_checkudata(L, 1, WS_CONN_MT);
+  WebSocketConn *conn = *udata;
+
+  if (conn) {
+    WsClose(conn);
+    *udata = NULL;
+  }
+
+  return 0;
+}
+
+// __gc metamethod
+static int LuaWebSocketGc(lua_State *L) {
+  return LuaWebSocketClose(L);
+}
+
+// connection methods
+static const luaL_Reg ws_conn_methods[] = {
+  {"recv", LuaWebSocketRecv},
+  {"send", LuaWebSocketSend},
+  {"close", LuaWebSocketClose},
+  {NULL, NULL}
+};
+
+// module functions
+static const luaL_Reg ws_funcs[] = {
+  {"connect", LuaWebSocketConnect},
+  {NULL, NULL}
+};
+
+// module initialization
+int luaopen_websocket(lua_State *L) {
+  // create metatable for WebSocketConn
+  luaL_newmetatable(L, WS_CONN_MT);
+  lua_pushvalue(L, -1);
+  lua_setfield(L, -2, "__index");
+  lua_pushcfunction(L, LuaWebSocketGc);
+  lua_setfield(L, -2, "__gc");
+  luaL_setfuncs(L, ws_conn_methods, 0);
+  lua_pop(L, 1);
+
+  // create module table
+  lua_newtable(L);
+  luaL_setfuncs(L, ws_funcs, 0);
+
+  return 1;
 }
