@@ -36,6 +36,104 @@ void WsMaskPayload(uint8_t *data, size_t len, uint32_t mask) {
   }
 }
 
+int WsSendFrame(uint8_t *out, size_t *out_len, const uint8_t *data, size_t len, uint8_t opcode, uint32_t mask) {
+  size_t pos = 0;
+
+  // byte 0: FIN=1, RSV=0, OPCODE
+  out[pos++] = 0x80 | opcode;
+
+  // byte 1: MASK=1, LEN
+  if (len < 126) {
+    out[pos++] = 0x80 | len;
+  } else if (len < 65536) {
+    out[pos++] = 0x80 | 126;
+    // 2-byte extended length (big-endian)
+    out[pos++] = (len >> 8) & 0xFF;
+    out[pos++] = len & 0xFF;
+  } else {
+    out[pos++] = 0x80 | 127;
+    // 8-byte extended length (big-endian)
+    out[pos++] = (len >> 56) & 0xFF;
+    out[pos++] = (len >> 48) & 0xFF;
+    out[pos++] = (len >> 40) & 0xFF;
+    out[pos++] = (len >> 32) & 0xFF;
+    out[pos++] = (len >> 24) & 0xFF;
+    out[pos++] = (len >> 16) & 0xFF;
+    out[pos++] = (len >> 8) & 0xFF;
+    out[pos++] = len & 0xFF;
+  }
+
+  // masking key (4 bytes)
+  memcpy(out + pos, &mask, 4);
+  pos += 4;
+
+  // masked payload
+  memcpy(out + pos, data, len);
+  WsMaskPayload(out + pos, len, mask);
+  pos += len;
+
+  *out_len = pos;
+  return 0;
+}
+
+int WsRecvFrame(const uint8_t *in, size_t in_len, uint8_t **data, size_t *len, uint8_t *opcode, bool *fin) {
+  if (in_len < 2) return -1;
+
+  size_t pos = 0;
+
+  // byte 0: FIN, RSV, OPCODE
+  *fin = (in[pos] & 0x80) != 0;
+  *opcode = in[pos] & 0x0F;
+  pos++;
+
+  // byte 1: MASK, LEN
+  bool masked = (in[pos] & 0x80) != 0;
+  uint64_t payload_len = in[pos] & 0x7F;
+  pos++;
+
+  // handle extended length
+  if (payload_len == 126) {
+    if (in_len < pos + 2) return -1;
+    payload_len = ((uint64_t)in[pos] << 8) | in[pos + 1];
+    pos += 2;
+  } else if (payload_len == 127) {
+    if (in_len < pos + 8) return -1;
+    payload_len = ((uint64_t)in[pos] << 56) |
+                  ((uint64_t)in[pos + 1] << 48) |
+                  ((uint64_t)in[pos + 2] << 40) |
+                  ((uint64_t)in[pos + 3] << 32) |
+                  ((uint64_t)in[pos + 4] << 24) |
+                  ((uint64_t)in[pos + 5] << 16) |
+                  ((uint64_t)in[pos + 6] << 8) |
+                  in[pos + 7];
+    pos += 8;
+  }
+
+  // read masking key if present
+  uint32_t mask = 0;
+  if (masked) {
+    if (in_len < pos + 4) return -1;
+    memcpy(&mask, in + pos, 4);
+    pos += 4;
+  }
+
+  // check we have enough data for payload
+  if (in_len < pos + payload_len) return -1;
+
+  // allocate and copy payload
+  *data = malloc(payload_len);
+  if (!*data) return -1;
+  memcpy(*data, in + pos, payload_len);
+  *len = payload_len;
+
+  // unmask if needed
+  if (masked) {
+    WsMaskPayload(*data, payload_len, mask);
+  }
+
+  return 0;
+}
+
 int WsParseUrl(const char *url, WsUrl *out, char **err) {
   const char *p = url;
 

@@ -33,6 +33,15 @@ typedef struct {
 int WsParseUrl(const char *url, WsUrl *out, char **err);
 void WsFreeUrl(WsUrl *url);
 
+// frame encoding/decoding
+#define WS_OP_TEXT 0x1
+#define WS_OP_CLOSE 0x8
+#define WS_OP_PING 0x9
+#define WS_OP_PONG 0xA
+
+int WsSendFrame(uint8_t *out, size_t *out_len, const uint8_t *data, size_t len, uint8_t opcode, uint32_t mask);
+int WsRecvFrame(const uint8_t *in, size_t in_len, uint8_t **data, size_t *len, uint8_t *opcode, bool *fin);
+
 TEST(websocket, maskPayload) {
   uint8_t data[] = "Hello";
   uint32_t mask = 0x12345678;
@@ -113,4 +122,193 @@ TEST(websocket, parseUrlInvalidScheme) {
   ASSERT_EQ(-1, rc);
   ASSERT_NE(NULL, err);
   free(err);
+}
+
+TEST(websocket, encodeBasicTextFrame) {
+  uint8_t frame[256];
+  size_t frame_len;
+  const char *msg = "Hello";
+  uint32_t mask = 0x12345678;
+
+  int rc = WsSendFrame(frame, &frame_len, (uint8_t*)msg, 5, WS_OP_TEXT, mask);
+
+  ASSERT_EQ(0, rc);
+
+  // frame structure: [header1][header2][mask:4bytes][masked_payload:5bytes]
+  // total: 2 + 4 + 5 = 11 bytes
+  ASSERT_EQ(11, frame_len);
+
+  // byte 0: FIN=1, RSV=0, OPCODE=0x1 -> 0x81
+  ASSERT_EQ(0x81, frame[0]);
+
+  // byte 1: MASK=1, LEN=5 -> 0x85
+  ASSERT_EQ(0x85, frame[1]);
+
+  // bytes 2-5: masking key
+  ASSERT_EQ(0x78, frame[2]);  // little-endian: LSB first
+  ASSERT_EQ(0x56, frame[3]);
+  ASSERT_EQ(0x34, frame[4]);
+  ASSERT_EQ(0x12, frame[5]);
+
+  // bytes 6-10: masked payload
+  // unmask to verify correct payload
+  uint8_t payload[5];
+  memcpy(payload, frame + 6, 5);
+  WsMaskPayload(payload, 5, mask);
+
+  ASSERT_EQ('H', payload[0]);
+  ASSERT_EQ('e', payload[1]);
+  ASSERT_EQ('l', payload[2]);
+  ASSERT_EQ('l', payload[3]);
+  ASSERT_EQ('o', payload[4]);
+}
+
+TEST(websocket, encodeExtendedLength126) {
+  uint8_t frame[512];
+  size_t frame_len;
+  uint8_t data[200];
+  uint32_t mask = 0xAABBCCDD;
+
+  // fill data with a pattern
+  for (int i = 0; i < 200; i++) {
+    data[i] = i & 0xFF;
+  }
+
+  int rc = WsSendFrame(frame, &frame_len, data, 200, WS_OP_TEXT, mask);
+
+  ASSERT_EQ(0, rc);
+
+  // frame structure: [header1][header2:126][ext_len:2bytes][mask:4bytes][payload:200bytes]
+  // total: 2 + 2 + 4 + 200 = 208 bytes
+  ASSERT_EQ(208, frame_len);
+
+  // byte 0: FIN=1, RSV=0, OPCODE=0x1 -> 0x81
+  ASSERT_EQ(0x81, frame[0]);
+
+  // byte 1: MASK=1, LEN=126 -> 0xFE
+  ASSERT_EQ(0xFE, frame[1]);
+
+  // bytes 2-3: extended length (200 in big-endian)
+  ASSERT_EQ(0x00, frame[2]);
+  ASSERT_EQ(0xC8, frame[3]);
+
+  // bytes 4-7: masking key
+  ASSERT_EQ(0xDD, frame[4]);  // little-endian
+  ASSERT_EQ(0xCC, frame[5]);
+  ASSERT_EQ(0xBB, frame[6]);
+  ASSERT_EQ(0xAA, frame[7]);
+
+  // verify first few bytes of payload unmask correctly
+  uint8_t payload[200];
+  memcpy(payload, frame + 8, 200);
+  WsMaskPayload(payload, 200, mask);
+
+  ASSERT_EQ(0, payload[0]);
+  ASSERT_EQ(1, payload[1]);
+  ASSERT_EQ(2, payload[2]);
+  ASSERT_EQ(199, payload[199]);
+}
+
+TEST(websocket, decodeBasicTextFrame) {
+  // create a server->client frame (unmasked): "Hello"
+  // byte 0: FIN=1, RSV=0, OPCODE=0x1 -> 0x81
+  // byte 1: MASK=0, LEN=5 -> 0x05
+  // bytes 2-6: "Hello"
+  uint8_t frame[] = {0x81, 0x05, 'H', 'e', 'l', 'l', 'o'};
+
+  uint8_t *data = NULL;
+  size_t len;
+  uint8_t opcode;
+  bool fin;
+
+  int rc = WsRecvFrame(frame, sizeof(frame), &data, &len, &opcode, &fin);
+
+  ASSERT_EQ(0, rc);
+  ASSERT_TRUE(fin);
+  ASSERT_EQ(WS_OP_TEXT, opcode);
+  ASSERT_EQ(5, len);
+  ASSERT_NE(NULL, data);
+
+  ASSERT_EQ('H', data[0]);
+  ASSERT_EQ('e', data[1]);
+  ASSERT_EQ('l', data[2]);
+  ASSERT_EQ('l', data[3]);
+  ASSERT_EQ('o', data[4]);
+
+  free(data);
+}
+
+TEST(websocket, encodeCloseFrame) {
+  uint8_t frame[256];
+  size_t frame_len;
+  uint32_t mask = 0x11223344;
+
+  // close frames typically have empty payload
+  int rc = WsSendFrame(frame, &frame_len, NULL, 0, WS_OP_CLOSE, mask);
+
+  ASSERT_EQ(0, rc);
+
+  // frame structure: [header1][header2][mask:4bytes]
+  // total: 2 + 4 = 6 bytes
+  ASSERT_EQ(6, frame_len);
+
+  // byte 0: FIN=1, RSV=0, OPCODE=0x8 -> 0x88
+  ASSERT_EQ(0x88, frame[0]);
+
+  // byte 1: MASK=1, LEN=0 -> 0x80
+  ASSERT_EQ(0x80, frame[1]);
+}
+
+TEST(websocket, decodePingFrame) {
+  // ping frame from server (unmasked), empty payload
+  // byte 0: FIN=1, RSV=0, OPCODE=0x9 -> 0x89
+  // byte 1: MASK=0, LEN=0 -> 0x00
+  uint8_t frame[] = {0x89, 0x00};
+
+  uint8_t *data = NULL;
+  size_t len;
+  uint8_t opcode;
+  bool fin;
+
+  int rc = WsRecvFrame(frame, sizeof(frame), &data, &len, &opcode, &fin);
+
+  ASSERT_EQ(0, rc);
+  ASSERT_TRUE(fin);
+  ASSERT_EQ(WS_OP_PING, opcode);
+  ASSERT_EQ(0, len);
+  ASSERT_NE(NULL, data);  // even empty frames allocate
+
+  free(data);
+}
+
+TEST(websocket, encodePongFrame) {
+  uint8_t frame[256];
+  size_t frame_len;
+  const char *payload = "echo";
+  uint32_t mask = 0xAABBCCDD;
+
+  // pong frames echo back the ping payload
+  int rc = WsSendFrame(frame, &frame_len, (uint8_t*)payload, 4, WS_OP_PONG, mask);
+
+  ASSERT_EQ(0, rc);
+
+  // frame structure: [header1][header2][mask:4bytes][payload:4bytes]
+  // total: 2 + 4 + 4 = 10 bytes
+  ASSERT_EQ(10, frame_len);
+
+  // byte 0: FIN=1, RSV=0, OPCODE=0xA -> 0x8A
+  ASSERT_EQ(0x8A, frame[0]);
+
+  // byte 1: MASK=1, LEN=4 -> 0x84
+  ASSERT_EQ(0x84, frame[1]);
+
+  // verify payload unmasked correctly
+  uint8_t unmasked[4];
+  memcpy(unmasked, frame + 6, 4);
+  WsMaskPayload(unmasked, 4, mask);
+
+  ASSERT_EQ('e', unmasked[0]);
+  ASSERT_EQ('c', unmasked[1]);
+  ASSERT_EQ('h', unmasked[2]);
+  ASSERT_EQ('o', unmasked[3]);
 }
