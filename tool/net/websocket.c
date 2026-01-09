@@ -18,6 +18,7 @@
 ╚─────────────────────────────────────────────────────────────────────────────*/
 #include <stdint.h>
 #include <stdbool.h>
+#include <errno.h>
 #include "libc/str/str.h"
 #include "libc/mem/mem.h"
 #include "libc/fmt/conv.h"
@@ -248,7 +249,11 @@ ssize_t WsRead(WebSocketConn *conn, void *buf, size_t len) {
       if (n <= 0) return -1;
     } else {
       n = read(conn->fd, ptr + total, len - total);
-      if (n <= 0) return -1;
+      if (n < 0) {
+        if (errno == EINTR) continue;
+        return -1;
+      }
+      if (n == 0) return -1;  // EOF
     }
     total += n;
   }
@@ -267,7 +272,11 @@ ssize_t WsWrite(WebSocketConn *conn, const void *buf, size_t len) {
       if (n <= 0) return -1;
     } else {
       n = write(conn->fd, ptr + total, len - total);
-      if (n <= 0) return -1;
+      if (n < 0) {
+        if (errno == EINTR) continue;
+        return -1;
+      }
+      if (n == 0) return -1;
     }
     total += n;
   }
