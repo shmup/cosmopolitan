@@ -407,7 +407,7 @@ int WsHandshake(WebSocketConn *conn, const char *host, const char *path, char **
  * @param err receives error message on failure (caller must free)
  * @return 0 on success, -1 on error
  */
-int WsConnect(const char *url, int timeout_ms, WebSocketConn **out, char **err) {
+int WsConnect(const char *url, WebSocketConn **out, char **err) {
   *out = NULL;
   *err = NULL;
 
@@ -441,7 +441,6 @@ int WsConnect(const char *url, int timeout_ms, WebSocketConn **out, char **err) 
     fd = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
     if (fd == -1) continue;
 
-    // TODO: apply timeout_ms to connect
     if (connect(fd, rp->ai_addr, rp->ai_addrlen) == 0) {
       break;  // success
     }
@@ -855,24 +854,14 @@ void WsClose(WebSocketConn *conn) {
 
 #define WS_CONN_MT "WebSocketConn"
 
-// ws.connect(url [, options]) → conn or (nil, error)
+// ws.connect(url) → conn or (nil, error)
 static int LuaWebSocketConnect(lua_State *L) {
   const char *url = luaL_checkstring(L, 1);
-  int timeout_ms = 30000;  // default 30 seconds
-
-  // check for options table
-  if (lua_istable(L, 2)) {
-    lua_getfield(L, 2, "timeout");
-    if (lua_isnumber(L, -1)) {
-      timeout_ms = lua_tointeger(L, -1);
-    }
-    lua_pop(L, 1);
-  }
 
   // connect
   WebSocketConn *conn = NULL;
   char *err = NULL;
-  if (WsConnect(url, timeout_ms, &conn, &err) != 0) {
+  if (WsConnect(url, &conn, &err) != 0) {
     lua_pushnil(L);
     lua_pushstring(L, err ? err : "connection failed");
     free(err);
