@@ -14,7 +14,8 @@ TEST_TOOL_NET_COMS = $(TEST_TOOL_NET_SRCS:%.c=o/$(MODE)/%)
 
 TEST_TOOL_NET_OBJS =						\
 	$(TEST_TOOL_NET_SRCS:%.c=o/$(MODE)/%.o)			\
-	o/$(MODE)/test/tool/net/redbean-tester.zip.o
+	o/$(MODE)/test/tool/net/redbean-tester.zip.o		\
+	o/$(MODE)/tool/net/websocket.o
 
 TEST_TOOL_NET_BINS =						\
 	$(TEST_TOOL_NET_COMS)					\
@@ -45,7 +46,11 @@ TEST_TOOL_NET_DIRECTDEPS =					\
 	LIBC_THREAD						\
 	LIBC_THREAD						\
 	LIBC_X							\
+	NET_HTTP						\
+	NET_HTTPS						\
+	THIRD_PARTY_LUA						\
 	THIRD_PARTY_MBEDTLS					\
+	THIRD_PARTY_MUSL					\
 	THIRD_PARTY_REGEX					\
 	THIRD_PARTY_SQLITE3
 
@@ -65,6 +70,17 @@ o/$(MODE)/test/tool/net/%.dbg:					\
 		$(TEST_TOOL_NET_DEPS)				\
 		$(TEST_TOOL_NET_A)				\
 		o/$(MODE)/test/tool/net/%.o			\
+		$(TEST_TOOL_NET_A).pkg				\
+		$(LIBC_TESTMAIN)				\
+		$(CRT)						\
+		$(APE_NO_MODIFY_SELF)
+	@$(APELINK)
+
+o/$(MODE)/test/tool/net/websocket_test.dbg:			\
+		$(TEST_TOOL_NET_DEPS)				\
+		$(TEST_TOOL_NET_A)				\
+		o/$(MODE)/test/tool/net/websocket_test.o	\
+		o/$(MODE)/tool/net/websocket.o			\
 		$(TEST_TOOL_NET_A).pkg				\
 		$(LIBC_TESTMAIN)				\
 		$(CRT)						\
