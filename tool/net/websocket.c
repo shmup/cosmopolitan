@@ -600,19 +600,26 @@ int WsSend(WebSocketConn *conn, const uint8_t *data, size_t len, char **err) {
   getrandom(&mask, 4, 0);
 
   // encode frame
-  uint8_t frame[16 + len];  // max header is 14 bytes + payload
+  uint8_t *frame = malloc(16 + len);  // max header is 14 bytes + payload
+  if (!frame) {
+    *err = strdup("out of memory");
+    return -1;
+  }
   size_t frame_len;
   if (WsSendFrame(frame, &frame_len, data, len, WS_OP_TEXT, mask) != 0) {
     *err = strdup("failed to encode frame");
+    free(frame);
     return -1;
   }
 
   // send over network
   if (WsWrite(conn, frame, frame_len) != frame_len) {
     *err = strdup("failed to write frame");
+    free(frame);
     return -1;
   }
 
+  free(frame);
   return 0;
 }
 
