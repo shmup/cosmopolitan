@@ -21,6 +21,7 @@
 #include "libc/str/str.h"
 #include "libc/mem/mem.h"
 #include "libc/fmt/conv.h"
+#include "libc/x/x.h"
 #include "libc/calls/calls.h"
 #include "libc/stdio/rand.h"
 #include "libc/sock/sock.h"
@@ -205,10 +206,7 @@ int WsParseUrl(const char *url, WsUrl *out, char **err) {
   }
 
   // extract host
-  size_t host_len = host_end - host_start;
-  out->host = malloc(host_len + 1);
-  memcpy(out->host, host_start, host_len);
-  out->host[host_len] = '\0';
+  out->host = xstrndup(host_start, host_end - host_start);
 
   p = host_end;
 
@@ -219,16 +217,16 @@ int WsParseUrl(const char *url, WsUrl *out, char **err) {
     while (*p >= '0' && *p <= '9') {
       p++;
     }
-    char *port_str = strndup(port_start, p - port_start);
+    char *port_str = xstrndup(port_start, p - port_start);
     out->port = atoi(port_str);
     free(port_str);
   }
 
   // parse path (everything else)
   if (*p == '\0') {
-    out->path = strdup("/");
+    out->path = xstrdup("/");
   } else {
-    out->path = strdup(p);
+    out->path = xstrdup(p);
   }
 
   return 0;
