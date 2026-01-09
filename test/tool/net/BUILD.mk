@@ -47,6 +47,7 @@ TEST_TOOL_NET_DIRECTDEPS =					\
 	LIBC_THREAD						\
 	LIBC_X							\
 	NET_HTTP						\
+	NET_HTTPS						\
 	THIRD_PARTY_LUA						\
 	THIRD_PARTY_MBEDTLS					\
 	THIRD_PARTY_MUSL					\

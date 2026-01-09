@@ -34,6 +34,7 @@
 #include "third_party/mbedtls/ctr_drbg.h"
 #include "third_party/musl/netdb.h"
 #include "net/http/escape.h"
+#include "net/https/https.h"
 #include "third_party/lua/lauxlib.h"
 #include "third_party/lua/lua.h"
 
@@ -509,8 +510,9 @@ int WsConnect(const char *url, WebSocketConn **out, char **err) {
     // set RNG callback
     mbedtls_ssl_conf_rng(conn->ssl_config, WsRngCallback, NULL);
 
-    // skip certificate verification for now (v1 simplification)
-    mbedtls_ssl_conf_authmode(conn->ssl_config, MBEDTLS_SSL_VERIFY_NONE);
+    // configure certificate verification
+    mbedtls_ssl_conf_ca_chain(conn->ssl_config, GetSslRoots(), 0);
+    mbedtls_ssl_conf_authmode(conn->ssl_config, MBEDTLS_SSL_VERIFY_REQUIRED);
 
     // setup SSL context with config
     rc = mbedtls_ssl_setup(conn->ssl, conn->ssl_config);
